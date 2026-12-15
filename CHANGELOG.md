@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Changed
+
+- The README's quick start walks through `make seed`'s data with real responses: a transfer, its retry, a reused key, a refund and a reconciliation. It also says which requests need an `Idempotency-Key`: reconciliation doesn't.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

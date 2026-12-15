@@ -58,18 +58,53 @@ Needs Docker. Running the tests also needs JDK 25.
 git clone https://github.com/taiwoteni/ledger-escrow.git
 cd ledger-escrow
 make up      # builds the app, starts it with Postgres, waits until healthy
-make seed    # demo accounts, a transfer, one released and one disputed escrow
+make seed    # three accounts, deposits, a transfer, one released and one disputed escrow; prints their ids
 make test    # 28 tests against a real Postgres (Testcontainers)
 make bench   # the benchmark below
 ```
 
-The API is at http://localhost:8080 with interactive docs at http://localhost:8080/docs. Every `/api` request needs an `X-Api-Key` header (`local-dev-key` by default); every write also needs an `Idempotency-Key`.
+The API is at http://localhost:8080 with interactive docs at http://localhost:8080/docs.
+- Every `/api` request needs an `X-Api-Key` header: `local-dev-key` by default.
+- Every write to accounts, money or escrows also needs an `Idempotency-Key`. Reconciliation doesn't.
+- Amounts are in minor units (kobo).
+
+### Try it
+
+`make seed` prints the ids of its accounts (Ada the buyer, Kemi the seller) and escrows. Use them below.
 
 ```sh
 export LEDGER_API_KEY=local-dev-key   # the default in .env.example; change it outside local development
-curl -X POST localhost:8080/api/transfers \
-  -H "X-Api-Key: $LEDGER_API_KEY" -H "Idempotency-Key: $(uuidgen)" -H 'Content-Type: application/json' \
-  -d '{"fromAccountId": "...", "toAccountId": "...", "amount": 2500}'
+key=$(uuidgen)
+curl -i localhost:8080/api/transfers \
+  -H "X-Api-Key: $LEDGER_API_KEY" -H "Idempotency-Key: $key" -H 'Content-Type: application/json' \
+  -d '{"fromAccountId": "<Ada>", "toAccountId": "<Kemi>", "amount": 2500}'
+```
+
+```
+HTTP/1.1 201
+Idempotent-Replayed: false
+{"transactionId":"a6f37319-…","kind":"TRANSFER","reference":null,
+ "legs":[{"accountId":"4eae63cd-…","direction":"DEBIT","amount":2500},
+         {"accountId":"cb9c442d-…","direction":"CREDIT","amount":2500}]}
+```
+
+Then try the cases idempotency exists for:
+- **A retry.** Send the same request again with the same key, as a client would after a timeout. The response is identical, with `Idempotent-Replayed: true`, and nothing is posted twice.
+- **A reused key.** The same key with a different amount is refused with `422 Idempotency key reused`.
+
+Next, settle the disputed escrow, and reconcile:
+
+```sh
+curl -X POST localhost:8080/api/escrows/<disputed>/refund \
+  -H "X-Api-Key: $LEDGER_API_KEY" -H "Idempotency-Key: $(uuidgen)"
+curl -X POST localhost:8080/api/reconciliations -H "X-Api-Key: $LEDGER_API_KEY"
+```
+
+- **The refund** returns the escrow in state `REFUNDED`. Its `history` lists every transition. The ones that moved money (`FUND`, `REFUND`) are linked to their journal transaction.
+- **Reconciliation** recomputes every balance from the journal. Here it is with the id and timestamps left out:
+
+```json
+{"accountsChecked":6,"escrowsChecked":2,"totalDebits":6652500,"totalCredits":6652500,"balanceSum":0,"drifts":[]}
 ```
 
 | Endpoint | What it does |
