@@ -1,11 +1,9 @@
 # Progress
 
-One entry per week, newest first. On Monday write three outcomes; on Friday mark each done or not, with a line on why.
+## Week of 2026-12-14
 
-## Week of YYYY-MM-DD
+- [x] Ledger: accounts, balanced append-only journal, deposits and transfers, enforced in the database as well as the app
+- [x] Escrow state machine with per-escrow holding accounts, idempotent writes, row locking, outbox, reconciliation
+- [x] Docs, decision records, benchmark: 10,000 transfers / 50 threads, zero drift
 
-- [ ] Outcome 1
-- [ ] Outcome 2
-- [ ] Outcome 3
-
-Notes:
+Notes: built from the template-spring-postgres template. All 28 tests pass; line coverage 95.8%.

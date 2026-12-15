@@ -7,17 +7,48 @@ A double-entry ledger and escrow state machine in Spring Boot and PostgreSQL: ba
 
 ## The problem
 
-<!-- Two sentences: what goes wrong without this, and for whom. -->
+A marketplace that holds a buyer's money until the goods arrive is only as trustworthy as its ledger: a retried request that pays twice, or two concurrent requests that both spend the same balance, is real money lost. This project shows one way to make those failures impossible rather than unlikely, and to prove it under load.
+
+I've built escrow payments in production under NDA. This is a public, from-scratch version of the ideas, using no code from any employer or client.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    client[Client] -->|HTTP JSON| api[Spring Boot service]
-    api -->|JdbcClient| db[(PostgreSQL)]
+    client([API client]) -->|X-Api-Key, Idempotency-Key| filter[API key filter]
+    filter --> idem[Idempotency<br/>claim key in same txn]
+    idem --> escrow[Escrow service<br/>state machine]
+    idem --> ledger[Ledger service<br/>the only writer of money]
+    escrow --> ledger
+    subgraph pg [PostgreSQL]
+        accounts[(accounts<br/>cached balances)]
+        journal[(journal<br/>append-only)]
+        escrows[(escrows +<br/>transitions)]
+        keys[(idempotency_keys)]
+        outbox[(outbox_events)]
+    end
+    ledger -->|SELECT ... FOR UPDATE<br/>in id order| accounts
+    ledger --> journal
+    escrow --> escrows
+    escrow --> outbox
+    idem --> keys
+    relay[Outbox relay] -->|SKIP LOCKED| outbox
+    recon[Nightly reconciliation<br/>REPEATABLE READ snapshot] --> journal
+    recon --> accounts
 ```
 
-More detail, including the main request flow, in [docs/architecture.md](docs/architecture.md).
+Every write runs in one database transaction: claim the idempotency key, lock the escrow (if any), lock the accounts in id order, check balances, append the journal entries, update the cached balances, record the escrow transition and its outbox event. Either all of it commits or none of it does. More in [docs/architecture.md](docs/architecture.md).
+
+### What enforces what
+
+| Rule | Enforced by |
+| --- | --- |
+| Every transaction balances (debits = credits) | The app before writing, and a deferred constraint trigger at commit |
+| The journal can't be edited or deleted | Database triggers on `UPDATE`, `DELETE` and `TRUNCATE` |
+| User balances never go negative | The app under row lock, and a `CHECK` constraint |
+| A retried request posts once | Idempotency key claimed in the same transaction as the write |
+| Two actions on one escrow can't both win | Escrow row lock, then the transition table |
+| Cached balances match the journal | Nightly reconciliation that flags any drift |
 
 ## Quick start
 
@@ -27,33 +58,75 @@ Needs Docker. Running the tests also needs JDK 25.
 git clone https://github.com/taiwoteni/ledger-escrow.git
 cd ledger-escrow
 make up      # builds the app, starts it with Postgres, waits until healthy
-make seed    # loads demo data
-make test    # integration tests against a real Postgres (Testcontainers)
+make seed    # demo accounts, a transfer, one released and one disputed escrow
+make test    # 28 tests against a real Postgres (Testcontainers)
+make bench   # the benchmark below
 ```
 
-The API is at http://localhost:8080, with interactive docs at http://localhost:8080/docs.
+The API is at http://localhost:8080 with interactive docs at http://localhost:8080/docs. Every `/api` request needs an `X-Api-Key` header (`local-dev-key` by default); every write also needs an `Idempotency-Key`.
+
+```sh
+export LEDGER_API_KEY=local-dev-key   # the default in .env.example; change it outside local development
+curl -X POST localhost:8080/api/transfers \
+  -H "X-Api-Key: $LEDGER_API_KEY" -H "Idempotency-Key: $(uuidgen)" -H 'Content-Type: application/json' \
+  -d '{"fromAccountId": "...", "toAccountId": "...", "amount": 2500}'
+```
+
+| Endpoint | What it does |
+| --- | --- |
+| `POST /api/accounts` | Open a user account |
+| `GET /api/accounts/{id}`, `/entries` | Balance and statement |
+| `POST /api/deposits`, `/api/transfers` | Move money (amounts in minor units) |
+| `POST /api/escrows` | Open an escrow between buyer and seller |
+| `POST /api/escrows/{id}/{action}` | `fund`, `ship`, `deliver`, `dispute`, `release`, `refund` |
+| `POST /api/reconciliations`, `GET .../latest` | Reconcile now, or read the last report |
 
 ## The number
 
-<!-- One hard number: a benchmark, a tested invariant, or a measured latency. -->
+**10,000 concurrent transfers, 1,000 retried with the same idempotency key: zero double-postings, money conserved to the unit, and zero drift on reconciliation.**
 
-| Metric | Result | How it was measured |
+| Measure | 100 accounts | 2 accounts (worst-case contention) |
 | --- | --- | --- |
-| | | Machine, load, and the exact command |
+| Transfers / client threads | 10,000 / 50 | 10,000 / 50 |
+| Retries replayed without a second posting | 1,000 of 1,000 | 1,000 of 1,000 |
+| Throughput | 1,592 transfers/s | 462 transfers/s |
+| Latency p50 / p95 / p99 | 27.7 / 43.7 / 57.9 ms | 108.4 / 132.7 / 152.0 ms |
+| Money conserved | 100,000,000 of 100,000,000 | 2,000,000 of 2,000,000 |
+| Reconciliation | clean, zero drift | clean, zero drift |
+
+How it was measured: `make bench` ([LedgerBenchmarkTest](src/test/java/io/github/taiwoteni/ledgerescrow/bench/LedgerBenchmarkTest.java)) on an Apple M3 Pro (12 cores, 18 GB), PostgreSQL 18.7 in Docker, the app and the HTTP client in one JVM, connection pool of 20. Every request goes over real HTTP through the API key filter and idempotency layer. Run `-Dbench.accounts=2` for the contention column. Throughput depends on the machine; the invariants don't.
+
+The second column is the cost of [row locking](docs/decisions/0002-locking-strategy.md): when every transfer touches the same two accounts they queue on the same locks, and throughput drops by about 3.4x. Correctness doesn't change.
 
 ## Failure modes and limits
 
-<!-- The two or three that matter most. The full list is in docs/failure-modes.md. -->
+- **Hot accounts serialise.** All writes to one account queue on its row lock; see the 2-account column above. Every deposit also locks the single external funding account.
+- **Idempotency keys never expire.** The table grows without limit; a production version needs a retention window.
+- **Outbox delivery is at-least-once.** A crash between publishing and marking re-sends the batch; consumers must deduplicate by event id.
+- **One currency, one API key.** No multi-currency, no per-user authorisation.
 
-See [docs/failure-modes.md](docs/failure-modes.md).
+The full list, with triggers and mitigations: [docs/failure-modes.md](docs/failure-modes.md).
 
 ## Decisions
 
-Recorded in [docs/decisions/](docs/decisions/), one file per decision.
+| | Decision |
+| --- | --- |
+| [0002](docs/decisions/0002-locking-strategy.md) | Pessimistic row locks, always taken in account-id order |
+| [0003](docs/decisions/0003-append-only-journal.md) | An append-only journal; corrections are reversing entries |
+| [0004](docs/decisions/0004-idempotency-in-the-same-transaction.md) | Idempotency keys claimed in the same transaction as the write |
+| [0005](docs/decisions/0005-escrow-state-machine.md) | The escrow lifecycle as an explicit transition table |
+| [0006](docs/decisions/0006-holding-account-per-escrow.md) | One holding account per escrow, and cached balances checked by reconciliation |
 
 ## Future work
 
-<!-- Anything from the "won't build" list goes here, not into the code. -->
+Out of scope on purpose (the project's "won't build" list):
+
+- Real payment-provider integration (card, bank transfer, payouts).
+- A user interface.
+- Authentication beyond a single API key, and per-user authorisation of escrow actions.
+- Multiple currencies and FX.
+
+Natural next steps: an expiry window for idempotency keys, a real broker behind the outbox relay, balance snapshots so reconciliation stays fast as the journal grows, and sharding hot accounts into sub-accounts.
 
 ## Licence
 
