@@ -1,0 +1,38 @@
+spring:
+  application:
+    name: ledger-escrow
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5433/app}
+    username: ${DATABASE_USER:app}
+    password: ${DATABASE_PASSWORD:app}
+    hikari:
+      maximum-pool-size: ${DATABASE_POOL_SIZE:20}
+  mvc:
+    problemdetails:
+      enabled: true
+  threads:
+    virtual:
+      enabled: true
+
+ledger:
+  # Every /api request must send this in the X-Api-Key header. Set LEDGER_API_KEY outside local development.
+  api-key: ${LEDGER_API_KEY:local-dev-key}
+  reconciliation:
+    # Nightly at 02:00 server time.
+    cron: ${RECONCILIATION_CRON:0 0 2 * * *}
+  outbox:
+    poll-interval-ms: ${OUTBOX_POLL_INTERVAL_MS:1000}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+springdoc:
+  swagger-ui:
+    path: /docs
